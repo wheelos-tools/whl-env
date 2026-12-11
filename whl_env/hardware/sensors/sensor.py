@@ -3,6 +3,8 @@ import time
 import json
 import logging
 import socket
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Tuple, Optional, Callable
@@ -600,18 +602,17 @@ class SensorHealthMonitor:
 
 
 # --- Example Usage ---
-if __name__ == "__main__":
+def _run_example(dummy_dir):
     # Example sensor configuration
     # Note: 'connectivity', 'data_stream', 'internal_health' are lists of checks
     # Each check has a 'type' and 'params' dictionary
-    SAMPLE_CONFIG = {
+    sample_config = {
         "sensors": [
             {
                 "name": "FrontLiDAR",
                 "type": "LiDAR",
                 "connectivity": [
-                    {"type": "device_file", "params": {"path": "/dev/ttyUSB_LIDAR_A"}}, # This path should exist for HEALTHY
-                    # {"type": "device_file", "params": {"path": "/dev/nonexistent_lidar"}}, # Uncomment to test CRITICAL connectivity
+                    {"type": "device_file", "params": {"path": os.path.join(dummy_dir, "lidar")}},
                 ],
                 "data_stream": [
                     {
@@ -634,7 +635,7 @@ if __name__ == "__main__":
                 "name": "FrontCamera",
                 "type": "Camera",
                 "connectivity": [
-                    {"type": "device_file", "params": {"path": "/dev/video0"}}, # Or your camera's actual device
+                    {"type": "device_file", "params": {"path": os.path.join(dummy_dir, "camera")}},
                     # {"type": "network_port", "params": {"host": "192.168.1.100", "port": 8080, "timeout": 0.5}}, # Example for IP camera
                 ],
                 "data_stream": [
@@ -663,7 +664,7 @@ if __name__ == "__main__":
                 "name": "GPS_Receiver",
                 "type": "GPS/GNSS",
                 "connectivity": [
-                    {"type": "device_file", "params": {"path": "/dev/ttyACM0"}},
+                    {"type": "device_file", "params": {"path": os.path.join(dummy_dir, "gps")}},
                 ],
                 "data_stream": [
                     {
@@ -700,26 +701,6 @@ if __name__ == "__main__":
         ]
     }
 
-    # Create a dummy device file for testing `device_file` check
-    # In a real system, these paths would exist naturally
-    dummy_device_path_lidar = "/dev/ttyUSB_LIDAR_A"
-    dummy_device_path_camera = "/dev/video0"
-    dummy_device_path_gps = "/dev/ttyACM0"
-
-    # Create dummy files if they don't exist, for testing purposes
-    for p in [dummy_device_path_lidar, dummy_device_path_camera, dummy_device_path_gps]:
-        if not os.path.exists(p):
-            try:
-                # Use mknod to create a character device file for more realism,
-                # but it requires root permissions. For simple testing, touch is enough.
-                # os.mknod(p, stat.S_IFCHR | 0o666, os.makedev(1, 0)) # Major/minor numbers example
-                with open(p, 'a'):
-                    os.utime(p, None) # Simply touch the file
-                logging.info(f"Created dummy device file for testing: {p}")
-            except Exception as e:
-                logging.warning(f"Could not create dummy device file '{p}': {e}. Connectivity check might fail.")
-
-
     # Initialize the placeholder middleware
     # You could pass simulation settings here to make specific topics fail or warn
     middleware_client = PlaceholderMiddleware(simulation_settings={
@@ -731,7 +712,7 @@ if __name__ == "__main__":
 
 
     # Initialize the sensor health monitor with the configuration and middleware
-    monitor = SensorHealthMonitor(SAMPLE_CONFIG, middleware_client)
+    monitor = SensorHealthMonitor(sample_config, middleware_client)
 
     # Run all checks
     final_report_list = monitor.run_all_checks()
@@ -778,11 +759,37 @@ if __name__ == "__main__":
 
     print(f"\nSYSTEM HEALTH: {overall_system_status}")
 
-    # Clean up dummy files
-    for p in [dummy_device_path_lidar, dummy_device_path_camera, dummy_device_path_gps]:
-        if os.path.exists(p):
+
+@contextmanager
+def _example_devices():
+    """Create example files in a private temporary directory, never in /dev."""
+    temp_root = os.path.abspath(os.environ.get("TMPDIR") or "/tmp")
+    if temp_root == "/dev" or temp_root.startswith("/dev/"):
+        raise RuntimeError("The example temporary directory must not be under /dev")
+    temp_root = os.path.realpath(temp_root)
+    if temp_root == "/dev" or temp_root.startswith("/dev/"):
+        raise RuntimeError("The example temporary directory must not be under /dev")
+
+    dummy_dir = tempfile.mkdtemp(prefix="sensor-example-", dir=temp_root)
+    created = []
+    try:
+        for name in ("lidar", "camera", "gps"):
+            path = os.path.join(dummy_dir, name)
+            with open(path, "x", encoding="utf-8"):
+                created.append(path)
+        yield dummy_dir
+    finally:
+        for path in reversed(created):
             try:
-                os.remove(p)
-                logging.info(f"Removed dummy device file: {p}")
-            except Exception as e:
-                logging.warning(f"Could not remove dummy device file '{p}': {e}.")
+                os.unlink(path)
+            except OSError as e:
+                logging.warning("Could not remove example file '%s': %s", path, e)
+        try:
+            os.rmdir(dummy_dir)
+        except OSError as e:
+            logging.warning("Could not remove example directory '%s': %s", dummy_dir, e)
+
+
+if __name__ == "__main__":
+    with _example_devices() as example_directory:
+        _run_example(example_directory)
