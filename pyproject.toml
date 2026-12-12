@@ -24,10 +24,14 @@ dependencies = [
   "psutil",
 ]
 
+[project.optional-dependencies]
+agent = ["mcp>=1.0,<2; python_version >= '3.10'"]
+
 keywords = ["whl_env", "wheelos",]
 
 [project.scripts]
 whl_env = "whl_env.main:main"
+whl-env-mcp = "whl_env.mcp_server:main"
 
 [tool.setuptools]
 package-dir = { "" = "." }

@@ -1,9 +1,43 @@
 # whl-env
 
-`whl-env` collects a read-only hardware and software environment snapshot for
-autonomous-driving systems, compares snapshots, and checks explicit expectations.
-Optional local log collection and rule-based diagnostics provide evidence for
-investigation; they do not prove that a vehicle or system is healthy.
+`whl-env` is a read-only collector for hardware, software, and optional startup
+log evidence on autonomous-driving platforms. It records observations and
+collection status for external review. It does not compare platforms, diagnose
+logs, or claim that a system or vehicle is healthy.
+
+## Agent tools (MCP)
+
+On Python 3.10+, install the optional MCP integration with
+`pip install '.[agent]'`, then configure the agent's MCP client to launch
+`whl-env-mcp` over stdio. For clients accepting command-based MCP server
+configuration, the entry is:
+
+```json
+{
+  "mcpServers": {
+    "whl-env": {
+      "command": "whl-env-mcp"
+    }
+  }
+}
+```
+
+The server exposes exactly three read-only tools:
+
+- `collect_hardware_info`: hardware inventory, device probes, and visible
+  runtime state. Accepts an optional `platform_id`.
+- `collect_software_info`: OS, software/package inventory, and environment
+  variables. Values are redacted by default; set
+  `include_environment_values=true` only when their contents are needed.
+  Accepts the same optional `platform_id`.
+- `collect_system_logs`: bounded raw journal, kernel (`dmesg` where applicable),
+  and current-boot timing logs. `boot`, `since`, and `max_bytes` limit capture.
+
+Each call returns machine-readable collection data and probe/source statuses;
+the MCP tools do not write files, create bundles, compare results, or analyze
+logs. Agent-side analysis and comparison are outside this project's scope.
+Pass a stable platform ID consistently to the hardware and software tools when
+you want the returned captures to be associated with the same platform.
 
 ## Installation
 
@@ -14,12 +48,12 @@ missing tools, unavailable devices and permission failures are reported in the
 result. No command implicitly runs `sudo`, changes device settings, or uploads
 data.
 
-## Snapshot
+## Environment snapshot
 
 ```bash
-whl_env -o system_info.json
-# Equivalent; redact all environment variable values:
-whl_env snapshot --redact-env -o system_info.json
+whl_env snapshot --platform-id orin-devkit-a -o system_info.json
+# Environment values are redacted by default; include them only when required:
+whl_env snapshot --platform-id orin-devkit-a --include-env -o system_info.json
 ```
 
 The versioned JSON contains `metadata`, `stable` and `dynamic` sections. Each
@@ -33,73 +67,40 @@ Network cameras and vendor-specific sensors may require additional tooling.
 The snapshot describes what the **current process** can see. A container may
 not see the host's devices, software or logs. An unavailable probe does not mean
 that a device is absent. Live memory usage, root filesystem usage and network
-and CAN states are in `dynamic` and excluded from snapshot comparison. CPU counts and memory size do
-not necessarily reflect container cgroup quotas; process CPU affinity is
-reported separately where supported. Filesystem usage
-of other mounts is not currently collected.
+and CAN states are in `dynamic`. CPU counts and memory size do not necessarily
+reflect container cgroup quotas; process CPU affinity is reported separately
+where supported. Filesystem usage of other mounts is not currently collected.
 
-Environment variables are collected by default and may contain credentials.
-Output files are created with mode `0600`; `--redact-env` replaces all values,
-not just recognized secrets. Review snapshots and logs before sharing or
-providing them to an AI tool. Use `-o -` only when stdout is a safe destination.
+Environment variable names are collected, but values are redacted by default.
+`--include-env` opts in to collecting all values, which may contain credentials;
+`--redact-env` remains available as an explicit redaction option. Output files
+are created with mode `0600` and existing files are not replaced unless
+`--force` is supplied. Review snapshots and logs before sharing or providing
+them to an AI tool. Use `-o -` only when stdout is a safe destination.
 
-## Compare and check
-
-```bash
-whl_env compare previous.json current.json -o changes.json
-whl_env check current.json baseline.json -o check.json
-```
-
-Comparison ignores `metadata` and `dynamic`; device lists use stable IDs when
-available. Incomplete probes are `unknown`, not equal. A baseline is an
-explicit set of expectations, never generated automatically from the host:
-
-```json
-{
-  "schema_version": "1.0",
-  "rules": [
-    {"id": "cores", "path": "stable.cpu.data.logical_cores",
-     "op": "min", "value": 4, "required": true},
-    {"id": "memory", "path": "stable.memory.data.total_bytes",
-     "op": "min", "value": 8589934592, "required": true},
-    {"id": "can0", "path": "stable.devices.data.socketcan.data",
-     "op": "contains", "value": {"interface": "can0"}, "required": true}
-  ]
-}
-```
-
-Operators are `eq`, `min`, `max`, and `contains`. A missing value or
-unavailable required probe is `unknown`; an optional rule can be `skipped` or
-`warning`. The report includes the expected value, actual value and evidence
-path. Rules may also explicitly check `dynamic` fields such as
-`dynamic.memory.data.available_bytes`. A passing result means only that the
-specified rules passed.
-
-## Logs and diagnostics
+## Startup log collection and capture bundle
 
 Log capture is opt-in and may require journal permissions. Set an appropriate
 time and size bound; historical kernel messages depend on retained journal data.
 
 ```bash
 whl_env logs --boot=-1 --since '2025-01-01' --max-bytes 1048576 -o logs.json
-whl_env diagnose logs.json -o diagnosis.json
-# Optional threshold, in seconds; no universal slow-boot threshold is assumed:
-whl_env diagnose logs.json --boot-warn-seconds 30 -o diagnosis.json
-whl_env bundle system_info.json logs.json --baseline baseline.json -o report.zip
+whl_env bundle system_info.json logs.json -o capture.zip
 ```
 
 The log collector bounds total captured bytes and command time, records
-truncation and failures, and does not request elevated privileges. Diagnosis
-reports possible issues with source lines; an empty report is not proof of
-health. The local bundle contains the snapshot, logs, diagnosis, optional
-baseline and check result, plus a SHA-256 manifest. It is not automatically
-redacted or uploaded.
+truncation and failures, and does not request elevated privileges. The bundle
+contains raw `snapshot.json` and `logs.json`, a `capture.json` index with
+capture time, platform ID, per-probe/source statuses and incomplete evidence
+paths, plus a SHA-256 manifest. The index is not a comparison or diagnosis.
+Environment variable values are redacted by default, but logs and device
+identifiers may still contain sensitive information. The bundle is local and
+is never uploaded.
 
-Commands return `0` for a completed operation or passing check, `1` for a
-detected difference, failed expectation or diagnostic finding, `2` for
-incomplete/unknown results or warnings, and `3` for input or execution errors.
-Snapshot exit `2` still leaves a usable JSON file with per-probe statuses.
-Bundle exit `0` confirms only that the archive was written.
+Snapshot and log collection return `0` when collection is complete and `2`
+when probes or log sources are incomplete; the JSON still records each status.
+Input and execution errors return `3`. Bundle exit `0` confirms only that the
+collection artifacts were packaged.
 
 The existing Jetson `whl_env/runtime/resource.py` is a separate, opt-in
 monitor. Diagnose performance using measurements from the relevant workload;

@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest import mock
 
-from whl_env import diagnosis
+from whl_env import diagnosis, log_capture
 
 
 def result(status="ok", content="", error=None, stderr="", truncated=False):
@@ -15,9 +15,9 @@ def result(status="ok", content="", error=None, stderr="", truncated=False):
 
 class CollectLogsTests(unittest.TestCase):
     def test_scoped_commands_and_serializable_result(self):
-        with mock.patch.object(diagnosis, "_run_command",
+        with mock.patch.object(log_capture, "_run_command",
                                side_effect=lambda *args: result()) as run:
-            logs = diagnosis.collect_logs(boot="-1", since="2025-01-01 12:00:00")
+            logs = log_capture.collect_logs(boot="-1", since="2025-01-01 12:00:00")
         commands = [call[0][0] for call in run.call_args_list]
         self.assertEqual(len(commands), 2)
         for command in commands:
@@ -37,9 +37,9 @@ class CollectLogsTests(unittest.TestCase):
             with self.subTest(boot=boot), mock.patch(
                     "builtins.open", mock.mock_open(
                         read_data="11111111-2222-3333-4444-555555555555\n")), \
-                    mock.patch.object(diagnosis, "_run_command",
+                    mock.patch.object(log_capture, "_run_command",
                                       side_effect=lambda *args: result()) as run:
-                diagnosis.collect_logs(boot=boot)
+                log_capture.collect_logs(boot=boot)
                 self.assertEqual(run.call_count, 2)
                 for call in run.call_args_list:
                     self.assertIn("--boot=" + boot, call[0][0])
@@ -50,9 +50,9 @@ class CollectLogsTests(unittest.TestCase):
         boot = "0123456789ABCDEF0123456789ABCDEF"
         with mock.patch("builtins.open", mock.mock_open(
                 read_data="01234567-89ab-cdef-0123-456789abcdef\n")), \
-                mock.patch.object(diagnosis, "_run_command",
+                mock.patch.object(log_capture, "_run_command",
                                   side_effect=lambda *args: result()) as run:
-            logs = diagnosis.collect_logs(boot=boot)
+            logs = log_capture.collect_logs(boot=boot)
         self.assertEqual(run.call_count, 4)
         self.assertEqual(run.call_args_list[1][0][0], ["dmesg", "--time-format=iso"])
         self.assertEqual(run.call_args_list[3][0][0], ["systemd-analyze", "critical-chain"])
@@ -60,17 +60,17 @@ class CollectLogsTests(unittest.TestCase):
 
     def test_unavailable_boot_id_is_conservatively_treated_as_historical(self):
         with mock.patch("builtins.open", side_effect=OSError("unavailable")), \
-                mock.patch.object(diagnosis, "_run_command",
+                mock.patch.object(log_capture, "_run_command",
                                   side_effect=lambda *args: result()) as run:
-            logs = diagnosis.collect_logs(boot="0123456789abcdef0123456789abcdef")
+            logs = log_capture.collect_logs(boot="0123456789abcdef0123456789abcdef")
         self.assertEqual(run.call_count, 2)
         self.assertIn("--kernel", run.call_args_list[1][0][0])
         self.assertEqual(logs["sources"][3]["status"], "skipped")
 
     def test_current_boot_commands_use_since_only_for_logs(self):
-        with mock.patch.object(diagnosis, "_run_command",
+        with mock.patch.object(log_capture, "_run_command",
                                side_effect=lambda *args: result()) as run:
-            diagnosis.collect_logs(boot="+0", since="today")
+            log_capture.collect_logs(boot="+0", since="today")
         commands = [call[0][0] for call in run.call_args_list]
         self.assertIn("--since=today", commands[0])
         self.assertIn("--since=today", commands[1])
@@ -83,8 +83,8 @@ class CollectLogsTests(unittest.TestCase):
             result("error", content="can0: bus-off", error="Command exited with status 1.",
                    stderr="No such boot ID"),
         ]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses):
-            logs = diagnosis.collect_logs(boot="-2")
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses):
+            logs = log_capture.collect_logs(boot="-2")
         self.assertEqual(logs["status"], "partial")
         self.assertEqual(logs["sources"][1]["status"], "error")
         self.assertIn("No such boot", logs["sources"][1]["stderr"])
@@ -97,8 +97,8 @@ class CollectLogsTests(unittest.TestCase):
     def test_critical_chain_timeout_is_partial(self):
         responses = [result(), result(), result(),
                      result("timeout", error="Command timed out after 5 seconds.")]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses) as run:
-            logs = diagnosis.collect_logs()
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses) as run:
+            logs = log_capture.collect_logs()
         self.assertEqual(run.call_count, 4)
         self.assertEqual(logs["sources"][3]["source"], "critical_chain")
         self.assertEqual(logs["sources"][3]["status"], "timeout")
@@ -112,8 +112,8 @@ class CollectLogsTests(unittest.TestCase):
             result(content="de"),
             result("truncated", content="fgh", truncated=True),
         ]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses) as run:
-            logs = diagnosis.collect_logs(max_bytes=8)
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses) as run:
+            logs = log_capture.collect_logs(max_bytes=8)
         self.assertEqual([call[0][1] for call in run.call_args_list], [2, 3, 3, 3])
         self.assertEqual([s["limit_bytes"] for s in logs["sources"]], [2, 3, 3, 3])
         self.assertEqual(logs["bytes_captured"], 8)
@@ -123,8 +123,8 @@ class CollectLogsTests(unittest.TestCase):
 
     def test_critical_chain_is_skipped_when_budget_is_exhausted(self):
         responses = [result(content="a"), result(content="b")]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses) as run:
-            logs = diagnosis.collect_logs(max_bytes=2)
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses) as run:
+            logs = log_capture.collect_logs(max_bytes=2)
         self.assertEqual(run.call_count, 2)
         self.assertEqual(logs["sources"][3]["status"], "skipped")
         self.assertEqual(logs["sources"][3]["error"], "Capture limit reached.")
@@ -138,12 +138,12 @@ class CollectLogsTests(unittest.TestCase):
             {"boot": "0123456789abcdef"}, {"boot": 0}, {"boot": "0\n"},
             {"since": "--all"}, {"since": "  -x"}, {"since": "today\n--all"},
             {"since": ""}, {"since": 42}, {"max_bytes": 0},
-            {"max_bytes": True}, {"max_bytes": diagnosis._MAX_BYTES + 1},
+            {"max_bytes": True}, {"max_bytes": log_capture._MAX_BYTES + 1},
         ]
-        with mock.patch.object(diagnosis, "_run_command") as run:
+        with mock.patch.object(log_capture, "_run_command") as run:
             for args in invalid:
                 with self.subTest(args=args), self.assertRaises(ValueError):
-                    diagnosis.collect_logs(**args)
+                    log_capture.collect_logs(**args)
             run.assert_not_called()
 
     def test_failures_are_distinguished_from_empty_logs(self):
@@ -155,8 +155,8 @@ class CollectLogsTests(unittest.TestCase):
             result("unavailable", error="Command not found: systemd-analyze."),
             result("unavailable", error="Command not found: systemd-analyze."),
         ]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses):
-            logs = diagnosis.collect_logs()
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses):
+            logs = log_capture.collect_logs()
         self.assertEqual(logs["status"], "partial")
         self.assertEqual([s["status"] for s in logs["sources"]],
                          ["error", "error", "unavailable", "unavailable"])
@@ -170,8 +170,8 @@ class CollectLogsTests(unittest.TestCase):
         content = "kernel: can0: bus-off\n"
         responses = [result(content=content, stderr=warning),
                      result(), result(), result()]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses):
-            logs = diagnosis.collect_logs()
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses):
+            logs = log_capture.collect_logs()
         journal = logs["sources"][0]
         self.assertEqual(journal["status"], "partial")
         self.assertTrue(journal["permission_limited"])
@@ -188,18 +188,18 @@ class CollectLogsTests(unittest.TestCase):
 
     def test_empty_journal_with_permission_hint_is_not_a_healthy_result(self):
         warning = "Hint: You are currently not seeing messages from other users and the system."
-        with mock.patch.object(diagnosis, "_run_command",
+        with mock.patch.object(log_capture, "_run_command",
                                side_effect=[result(stderr=warning), result()]):
-            logs = diagnosis.collect_logs(boot="-1")
+            logs = log_capture.collect_logs(boot="-1")
         self.assertEqual(logs["status"], "partial")
         self.assertEqual(logs["sources"][0]["status"], "partial")
         self.assertEqual(diagnosis.diagnose_logs(logs), [])
 
     def test_historical_kernel_permission_hint_is_partial(self):
         warning = "NOT SEEING MESSAGES FROM OTHER USERS AND THE SYSTEM"
-        with mock.patch.object(diagnosis, "_run_command",
+        with mock.patch.object(log_capture, "_run_command",
                                side_effect=[result(), result(stderr=warning)]):
-            logs = diagnosis.collect_logs(boot="-1")
+            logs = log_capture.collect_logs(boot="-1")
         self.assertEqual(logs["sources"][0]["status"], "ok")
         self.assertEqual(logs["sources"][1]["status"], "partial")
         self.assertTrue(logs["sources"][1]["permission_limited"])
@@ -209,9 +209,9 @@ class CollectLogsTests(unittest.TestCase):
         for warning in ("Operation not permitted", "Permission denied",
                         "Insufficient permissions"):
             with self.subTest(warning=warning), mock.patch.object(
-                    diagnosis, "_run_command",
+                    log_capture, "_run_command",
                     side_effect=[result(), result(stderr=warning), result(), result()]):
-                logs = diagnosis.collect_logs()
+                logs = log_capture.collect_logs()
                 self.assertEqual(logs["sources"][1]["status"], "partial")
                 self.assertTrue(logs["sources"][1]["permission_limited"])
                 self.assertEqual(logs["status"], "partial")
@@ -219,13 +219,13 @@ class CollectLogsTests(unittest.TestCase):
     def test_permission_warnings_keep_prior_failure_and_truncation(self):
         for status in ("error", "timeout", "truncated"):
             with self.subTest(status=status), mock.patch.object(
-                    diagnosis, "_run_command",
+                    log_capture, "_run_command",
                     side_effect=[result(status, content="error from kernel",
                                         error="command did not finish",
                                         stderr="Permission denied",
                                         truncated=status == "truncated"),
                                  result()]):
-                logs = diagnosis.collect_logs(boot="-1")
+                logs = log_capture.collect_logs(boot="-1")
                 source = logs["sources"][0]
                 self.assertEqual(source["status"], status)
                 self.assertTrue(source["permission_limited"])
@@ -237,10 +237,10 @@ class CollectLogsTests(unittest.TestCase):
     def test_unrelated_stderr_and_warning_in_log_content_do_not_mark_partial(self):
         warning = "not seeing messages from other users and the system"
         with mock.patch.object(
-                diagnosis, "_run_command",
+                log_capture, "_run_command",
                 side_effect=[result(content=warning, stderr="Notice: using local journal."),
                              result()]):
-            logs = diagnosis.collect_logs(boot="-1")
+            logs = log_capture.collect_logs(boot="-1")
         self.assertEqual(logs["status"], "ok")
         self.assertEqual(logs["sources"][0]["status"], "ok")
         self.assertFalse(logs["sources"][0]["permission_limited"])
@@ -257,8 +257,8 @@ class CollectLogsTests(unittest.TestCase):
                 else "pass"
             return popen([sys.executable, "-c", script], **kwargs)
 
-        with mock.patch.object(diagnosis.subprocess, "Popen", side_effect=launch):
-            logs = diagnosis.collect_logs(boot="-1")
+        with mock.patch.object(log_capture.subprocess, "Popen", side_effect=launch):
+            logs = log_capture.collect_logs(boot="-1")
         self.assertEqual(logs["sources"][0]["status"], "partial")
         self.assertEqual(logs["sources"][0]["content"], "log line")
         self.assertEqual(logs["sources"][0]["stderr"], warning)
@@ -271,8 +271,8 @@ class CollectLogsTests(unittest.TestCase):
 
         for limit in (1, 2, 3, 4, 5):
             with self.subTest(limit=limit), mock.patch.object(
-                    diagnosis, "_run_command", side_effect=capture) as run:
-                logs = diagnosis.collect_logs(max_bytes=limit)
+                    log_capture, "_run_command", side_effect=capture) as run:
+                logs = log_capture.collect_logs(max_bytes=limit)
                 self.assertEqual(run.call_count, min(limit, 4))
                 self.assertEqual(logs["bytes_captured"], limit)
                 self.assertTrue(logs["truncated"])
@@ -289,8 +289,8 @@ class CollectLogsTests(unittest.TestCase):
         def capture(_, limit):
             return result("truncated", content="x" * limit, truncated=True)
 
-        with mock.patch.object(diagnosis, "_run_command", side_effect=capture) as run:
-            logs = diagnosis.collect_logs(boot="-1", max_bytes=20)
+        with mock.patch.object(log_capture, "_run_command", side_effect=capture) as run:
+            logs = log_capture.collect_logs(boot="-1", max_bytes=20)
         self.assertEqual([call[0][1] for call in run.call_args_list], [10, 10])
         self.assertEqual([s["limit_bytes"] for s in logs["sources"]], [10, 10, 0, 0])
         self.assertEqual(logs["bytes_captured"], 20)
@@ -299,8 +299,8 @@ class CollectLogsTests(unittest.TestCase):
     def test_unused_shares_are_available_to_later_sources(self):
         responses = [result("truncated", content="x" * 100, truncated=True),
                      result(content="can"), result(content="time"), result(content="chain")]
-        with mock.patch.object(diagnosis, "_run_command", side_effect=responses) as run:
-            logs = diagnosis.collect_logs(max_bytes=400)
+        with mock.patch.object(log_capture, "_run_command", side_effect=responses) as run:
+            logs = log_capture.collect_logs(max_bytes=400)
         self.assertEqual([call[0][1] for call in run.call_args_list], [100, 100, 149, 293])
         self.assertEqual(logs["bytes_captured"], 112)
         self.assertEqual(logs["status"], "partial")
@@ -319,8 +319,8 @@ class CollectLogsTests(unittest.TestCase):
             script = "import sys; sys.stdout.write({!r})".format(text[key])
             return popen([sys.executable, "-c", script], **kwargs)
 
-        with mock.patch.object(diagnosis.subprocess, "Popen", side_effect=launch):
-            logs = diagnosis.collect_logs(max_bytes=400)
+        with mock.patch.object(log_capture.subprocess, "Popen", side_effect=launch):
+            logs = log_capture.collect_logs(max_bytes=400)
         sources = logs["sources"]
         self.assertEqual([s["status"] for s in sources], ["truncated", "ok", "ok", "ok"])
         self.assertTrue(logs["truncated"])
@@ -336,15 +336,15 @@ class CollectLogsTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def test_missing_command(self):
-        with mock.patch.object(diagnosis.subprocess, "Popen", side_effect=FileNotFoundError):
-            output = diagnosis._run_command(["journalctl"], 100)
+        with mock.patch.object(log_capture.subprocess, "Popen", side_effect=FileNotFoundError):
+            output = log_capture._run_command(["journalctl"], 100)
         self.assertEqual(output["status"], "unavailable")
         self.assertIsNotNone(output["error"])
 
     def test_exit_failure_captures_error_and_uses_restricted_subprocess(self):
         popen = subprocess.Popen
-        with mock.patch.object(diagnosis.subprocess, "Popen", wraps=popen) as called:
-            output = diagnosis._run_command(
+        with mock.patch.object(log_capture.subprocess, "Popen", wraps=popen) as called:
+            output = log_capture._run_command(
                 [sys.executable, "-c", "import sys; sys.stderr.write('permission denied'); sys.exit(2)"],
                 100)
         self.assertEqual(output["status"], "error")
@@ -356,16 +356,16 @@ class CommandTests(unittest.TestCase):
 
     def test_timeout_is_not_reported_as_empty_success(self):
         popen = subprocess.Popen
-        with mock.patch.object(diagnosis.subprocess, "Popen", wraps=popen):
-            output = diagnosis._run_command(
+        with mock.patch.object(log_capture.subprocess, "Popen", wraps=popen):
+            output = log_capture._run_command(
                 [sys.executable, "-c", "import time; time.sleep(2)"], 100, timeout=0.1)
         self.assertEqual(output["status"], "timeout")
         self.assertIn("timed out", output["error"])
 
     def test_output_is_bounded_even_when_command_writes_more(self):
         popen = subprocess.Popen
-        with mock.patch.object(diagnosis.subprocess, "Popen", wraps=popen):
-            output = diagnosis._run_command(
+        with mock.patch.object(log_capture.subprocess, "Popen", wraps=popen):
+            output = log_capture._run_command(
                 [sys.executable, "-c", "import sys; sys.stdout.write('x' * 1000000)"], 32)
         self.assertTrue(output["truncated"])
         self.assertEqual(output["status"], "truncated")
@@ -373,13 +373,13 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(output["content"], "x" * 32)
 
     def test_exact_limit_is_not_truncated(self):
-        output = diagnosis._run_command(
+        output = log_capture._run_command(
             [sys.executable, "-c", "import sys; sys.stdout.write('abc')"], 3)
         self.assertEqual(output["status"], "ok")
         self.assertFalse(output["truncated"])
 
     def test_stderr_also_counts_toward_capture_limit(self):
-        output = diagnosis._run_command(
+        output = log_capture._run_command(
             [sys.executable, "-c",
              "import sys; sys.stderr.write('x' * 1000000)"], 16)
         self.assertTrue(output["truncated"])

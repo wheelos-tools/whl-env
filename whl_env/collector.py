@@ -1,5 +1,6 @@
 """Read-only, best-effort collection of an environment snapshot."""
 
+import csv
 import datetime
 import json
 import os
@@ -83,16 +84,35 @@ def _os_info() -> Dict[str, Any]:
     return result
 
 
-def _gpu() -> Dict[str, Any]:
-    try:
-        import pynvml  # pylint: disable=import-outside-toplevel
-    except ImportError as exc:
-        raise ProbeUnavailable("pynvml is not installed") from exc
+def _gpu_from_nvidia_smi() -> Dict[str, Any]:
+    output = _command([
+        "nvidia-smi", "--query-gpu=name,uuid,memory.total,driver_version",
+        "--format=csv,noheader,nounits",
+    ])
+    devices = []
+    driver_version = None
+    for row in csv.reader(output.splitlines(), skipinitialspace=True):
+        if len(row) != 4 or not row[0].strip() or not row[1].strip():
+            raise ProbeUnavailable("Invalid nvidia-smi GPU inventory output")
+        name, uuid, memory_mib, driver = (value.strip() for value in row)
+        devices.append({
+            "id": uuid,
+            "model": name,
+            "memory_bytes": int(memory_mib) * 1024 * 1024 if memory_mib.isdecimal() else None,
+        })
+        if driver_version is None:
+            driver_version = driver if driver and driver.upper() != "N/A" else None
+    if not devices:
+        raise ProbeUnavailable("nvidia-smi returned no GPU inventory")
+    return {
+        "inventory_source": "nvidia-smi",
+        "driver_version": driver_version,
+        "devices": sorted(devices, key=lambda device: device["id"]),
+    }
 
-    try:
-        pynvml.nvmlInit()
-    except pynvml.NVMLError as exc:
-        raise ProbeUnavailable(f"NVML initialization failed: {exc}") from exc
+
+def _gpu_from_nvml(pynvml: Any) -> Dict[str, Any]:
+    pynvml.nvmlInit()
     try:
         devices = []
         for index in range(pynvml.nvmlDeviceGetCount()):
@@ -104,11 +124,23 @@ def _gpu() -> Dict[str, Any]:
                 "memory_bytes": pynvml.nvmlDeviceGetMemoryInfo(handle).total,
             })
         return {
+            "inventory_source": "NVML",
             "driver_version": _text(pynvml.nvmlSystemGetDriverVersion()),
             "devices": sorted(devices, key=lambda device: device["id"]),
         }
     finally:
         pynvml.nvmlShutdown()
+
+
+def _gpu() -> Dict[str, Any]:
+    try:
+        import pynvml  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return _gpu_from_nvidia_smi()
+    try:
+        return _gpu_from_nvml(pynvml)
+    except pynvml.NVMLError:
+        return _gpu_from_nvidia_smi()
 
 
 def _text(value: Any) -> str:
@@ -231,43 +263,87 @@ def _split_can_state(devices: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-def collect_system_info() -> Dict[str, Any]:
-    """Collect independent probes without modifying system state."""
-    stable_probes = {
-        "os": (_os_info, "platform, /etc/os-release"),
-        "cpu": (_cpu, "psutil, /proc/cpuinfo"),
-        "memory": (_memory, "psutil"),
-        "disks": (_disk, "lsblk"),
-        "gpu": (_gpu, "NVML"),
-        "network": (_network, "psutil"),
-        "pci": (lambda: _sysfs_devices("/sys/bus/pci/devices", ("vendor", "device", "class")),
-                "sysfs"),
-        "usb": (lambda: _sysfs_devices(
-            "/sys/bus/usb/devices", ("idVendor", "idProduct", "manufacturer", "product", "serial")),
-                "sysfs"),
-        "devices": (collect_devices, "sysfs, ip"),
-        "nvidia_software": (collect_nvidia_software, "local NVIDIA tools and packages"),
-        "packages": (_packages, "package manager"),
-        "environment": (lambda: dict(sorted(os.environ.items())), "process environment"),
-    }
-    context = {
+def _metadata() -> Dict[str, Any]:
+    return {
         "hostname": platform.node(),
         "scope": "current process namespaces; host visibility is not guaranteed",
         "container_marker": Path("/.dockerenv").exists(),
     }
-    stable = {name: _probe(fn, source) for name, (fn, source) in stable_probes.items()}
+
+
+def _collect_hardware() -> tuple:
+    hardware_probes = {
+        "cpu": (_cpu, "psutil, /proc/cpuinfo"),
+        "memory": (_memory, "psutil"),
+        "disks": (_disk, "lsblk"),
+        "gpu": (_gpu, "NVML or nvidia-smi"),
+        "network": (_network, "psutil"),
+        "pci": (lambda: _sysfs_devices(
+            "/sys/bus/pci/devices", ("vendor", "device", "class")), "sysfs"),
+        "usb": (lambda: _sysfs_devices(
+            "/sys/bus/usb/devices",
+            ("idVendor", "idProduct", "manufacturer", "product", "serial")), "sysfs"),
+        "devices": (collect_devices, "sysfs, ip"),
+    }
+    dynamic_probes = {
+        "cpu_affinity": (_cpu_affinity, "sched_getaffinity"),
+        "memory": (_memory_usage, "psutil"),
+        "root_filesystem": (_root_filesystem, "psutil"),
+        "network": (_network_state, "psutil"),
+    }
+    stable = {name: _probe(fn, source)
+              for name, (fn, source) in hardware_probes.items()}
     can_state = _split_can_state(stable["devices"])
+    dynamic = {name: _probe(fn, source)
+               for name, (fn, source) in dynamic_probes.items()}
+    dynamic["canbus"] = can_state
+    return stable, dynamic
+
+
+def _collect_software(include_environment_values: bool) -> Dict[str, Any]:
+    environment = dict(sorted(os.environ.items()))
+    if not include_environment_values:
+        environment = {name: "[REDACTED]" for name in environment}
+    probes = {
+        "os": (_os_info, "platform, /etc/os-release"),
+        "nvidia_software": (collect_nvidia_software, "local NVIDIA tools and packages"),
+        "packages": (_packages, "package manager"),
+        "environment": (lambda: environment, "process environment"),
+    }
+    return {name: _probe(fn, source) for name, (fn, source) in probes.items()}
+
+
+def _snapshot(metadata: Dict[str, Any], stable: Dict[str, Any],
+              dynamic: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "schema_version": "1.0",
         "metadata": {
             "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "tool_version": whl_env.__version__,
-            "context": context,
+            "context": metadata,
         },
         "stable": stable,
-        "dynamic": {"cpu_affinity": _probe(_cpu_affinity, "sched_getaffinity"),
-                    "memory": _probe(_memory_usage, "psutil"),
-                    "root_filesystem": _probe(_root_filesystem, "psutil"),
-                    "network": _probe(_network_state, "psutil"),
-                    "canbus": can_state},
+        "dynamic": dynamic,
     }
+
+
+def collect_hardware_info() -> Dict[str, Any]:
+    """Collect hardware inventory and runtime state without software probes."""
+    stable, dynamic = _collect_hardware()
+    return _snapshot(_metadata(), stable, dynamic)
+
+
+def collect_software_info(include_environment_values: bool = False) -> Dict[str, Any]:
+    """Collect software inventory and environment names; redact values by default."""
+    stable = _collect_software(include_environment_values)
+    snapshot = _snapshot(_metadata(), stable, {})
+    snapshot["metadata"]["environment_values_redacted"] = (
+        not include_environment_values)
+    return snapshot
+
+
+def collect_system_info() -> Dict[str, Any]:
+    """Collect hardware and software probes without modifying system state."""
+    hardware, dynamic = _collect_hardware()
+    software = _collect_software(include_environment_values=True)
+    return _snapshot(_metadata(), {**hardware, **software}, dynamic)

@@ -1,5 +1,6 @@
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,6 +9,34 @@ from whl_env import collector
 
 
 class ProbeTests(unittest.TestCase):
+    def test_gpu_falls_back_to_nvidia_smi_when_nvml_is_unsupported(self):
+        nvml = types.ModuleType("pynvml")
+
+        class NvmlError(Exception):
+            pass
+
+        nvml.NVMLError = NvmlError
+        nvml.nvmlInit = mock.Mock()
+        nvml.nvmlDeviceGetCount = mock.Mock(
+            side_effect=NvmlError("Not Supported"))
+        nvml.nvmlShutdown = mock.Mock()
+        output = ("Orin (nvgpu), GPU-test, [N/A], 540.4.0\n"
+                  "Test GPU, GPU-test-2, 1024, 540.4.0\n")
+        command = [
+            "nvidia-smi", "--query-gpu=name,uuid,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ]
+        with mock.patch.dict("sys.modules", {"pynvml": nvml}), \
+                mock.patch.object(collector, "_command", return_value=output) as run:
+            result = collector._gpu()
+        self.assertEqual(result["inventory_source"], "nvidia-smi")
+        self.assertEqual(result["driver_version"], "540.4.0")
+        self.assertEqual(result["devices"][0]["model"], "Orin (nvgpu)")
+        self.assertIsNone(result["devices"][0]["memory_bytes"])
+        self.assertEqual(result["devices"][1]["memory_bytes"], 1024 * 1024 * 1024)
+        nvml.nvmlShutdown.assert_called_once_with()
+        run.assert_called_once_with(command)
+
     def test_errors_are_reported_without_claiming_success(self):
         def fail():
             raise PermissionError("not allowed")
@@ -34,6 +63,22 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(snapshot["stable"]["cpu"]["status"], "error")
         self.assertEqual(snapshot["stable"]["memory"]["status"], "ok")
         json.dumps(snapshot)
+
+    def test_software_collection_redacts_environment_values_by_default(self):
+        patches = (
+            mock.patch.object(collector, "_os_info", return_value={}),
+            mock.patch.object(collector, "collect_nvidia_software", return_value={}),
+            mock.patch.object(collector, "_packages", return_value={}),
+        )
+        with mock.patch.dict(collector.os.environ, {"TOKEN": "secret"}, clear=True):
+            with patches[0], patches[1], patches[2]:
+                redacted = collector.collect_software_info()
+                included = collector.collect_software_info(include_environment_values=True)
+        self.assertEqual(redacted["stable"]["environment"]["data"],
+                         {"TOKEN": "[REDACTED]"})
+        self.assertTrue(redacted["metadata"]["environment_values_redacted"])
+        self.assertEqual(included["stable"]["environment"]["data"], {"TOKEN": "secret"})
+        self.assertFalse(included["metadata"]["environment_values_redacted"])
 
     def test_device_attribute_failure_is_partial_not_silent(self):
         with tempfile.TemporaryDirectory() as root:
